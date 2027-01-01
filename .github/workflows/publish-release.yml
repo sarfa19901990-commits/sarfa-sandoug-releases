@@ -1,0 +1,131 @@
+name: Publish Public APK Release
+
+on:
+  push:
+    branches:
+      - 'staging/v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-public-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trigger ref
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Publish release asset from staging branch
+        if: startsWith(github.ref, 'refs/heads/staging/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -f release.json
+          VERSION="$(jq -r '.version' release.json)"
+          CODE="$(jq -r '.code' release.json)"
+          TAG="$(jq -r '.tag' release.json)"
+          APK_NAME="$(jq -r '.apk_name' release.json)"
+          PUBLISHED_AT="$(jq -r '.published_at' release.json)"
+          NOTES="$(jq -r '.notes // ""' release.json)"
+
+          test -n "$VERSION"
+          test -n "$TAG"
+          test -f "$APK_NAME"
+
+          SIZE_BYTES="$(stat -c%s "$APK_NAME")"
+          SIZE_MB="$(python3 -c "print(f'{int($SIZE_BYTES) / 1048576.0:.1f}')")"
+          if [[ -z "$NOTES" ]]; then
+            NOTES="تحميل مباشر لملف التثبيت للأندرويد (${APK_NAME}) — الإصدار v${VERSION} (كود ${CODE}) — موقّع بمفتاح دائم للتحديث المباشر فوق النسخة المثبتة."
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" --clobber
+            gh release edit "$TAG" --title "صرفه صندوق ${TAG}" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$APK_NAME" \
+              --target main \
+              --title "صرفه صندوق ${TAG}" \
+              --notes "$NOTES"
+          fi
+
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_NAME}"
+          python3 - "$RUNNER_TEMP/entry.json" "$VERSION" "$CODE" "$TAG" "$APK_NAME" "$DOWNLOAD_URL" "$SIZE_MB" "$PUBLISHED_AT" <<'PY'
+          import json, sys, pathlib
+          out, version, code, tag, apk_name, url, size_mb, published_at = sys.argv[1:]
+          entry = {
+              "version": version,
+              "code": int(code),
+              "tag": tag,
+              "apk_name": apk_name,
+              "url": url,
+              "size_mb": size_mb,
+              "published_at": published_at,
+          }
+          pathlib.Path(out).write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Update releases.json on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          MAIN_DIR="$RUNNER_TEMP/main-repo"
+          rm -rf "$MAIN_DIR"
+          git clone --depth 1 --branch main "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$MAIN_DIR"
+          cd "$MAIN_DIR"
+
+          if [[ -f "$RUNNER_TEMP/entry.json" ]]; then
+            python3 - "$RUNNER_TEMP/entry.json" <<'PY'
+          import json, sys, pathlib
+
+          entry = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          idx_path = pathlib.Path("releases.json")
+          items = []
+          if idx_path.exists():
+              try:
+                  raw = json.loads(idx_path.read_text(encoding="utf-8"))
+                  if isinstance(raw, list):
+                      items = raw
+              except Exception:
+                  items = []
+
+          items = [
+              it for it in items
+              if isinstance(it, dict)
+              and it.get("version") != entry["version"]
+              and it.get("tag") != entry["tag"]
+          ]
+          items.append(entry)
+          items.sort(key=lambda x: (int(x.get("code") or 0), str(x.get("published_at") or "")), reverse=True)
+          items = items[:30]
+          idx_path.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          fi
+
+          git config user.name "sarfa-release-bot"
+          git config user.email "actions@users.noreply.github.com"
+          if [[ -n "$(git status --porcelain releases.json)" ]]; then
+            git add releases.json
+            TAG_MSG="$(jq -r '.tag // "index"' "$RUNNER_TEMP/entry.json" 2>/dev/null || echo 'index')"
+            git commit -m "chore: publish ${TAG_MSG} to releases.json"
+            git push origin main
+          fi
+
+      - name: Clean up temporary staging branch
+        if: always() && startsWith(github.ref, 'refs/heads/staging/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push origin --delete "$BRANCH" || true
