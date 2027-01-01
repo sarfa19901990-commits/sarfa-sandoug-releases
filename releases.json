@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.7.3",
+    "code": 20,
+    "tag": "v0.7.3",
+    "apk_name": "Sarfa-Sandoug-0.7.3.apk",
+    "url": "https://github.com/sarfa19901990-commits/sarfa-sandoug-releases/releases/download/v0.7.3/Sarfa-Sandoug-0.7.3.apk",
+    "size_mb": "11.4",
+    "published_at": "2027-01-01T21:38:03Z"
+  },
+  {
     "version": "0.7.2",
     "code": 19,
     "tag": "v0.7.2",
